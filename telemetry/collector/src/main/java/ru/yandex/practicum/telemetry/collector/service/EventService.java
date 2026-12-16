@@ -26,20 +26,24 @@ public class EventService {
     public CompletableFuture<Void> collect(SensorEvent event) {
         log.info("Collecting sensor event {} from sensor {} for hub {} at {}",
                 event.getType(), event.getId(), event.getHubId(), event.getTimestamp());
-        return publish(topics.sensors(), event.getHubId(), event.getTimestamp(), mapper.map(event));
+        var avroEvent = mapper.map(event);
+        return publish(topics.sensors(), event.getHubId(), event.getTimestamp(), avroEvent);
     }
 
     public CompletableFuture<Void> collect(HubEvent event) {
         log.info("Collecting hub event {} for hub {} at {}",
                 event.getType(), event.getHubId(), event.getTimestamp());
-        return publish(topics.hubs(), event.getHubId(), event.getTimestamp(), mapper.map(event));
+        var avroEvent = mapper.map(event);
+        return publish(topics.hubs(), event.getHubId(), event.getTimestamp(), avroEvent);
     }
 
     private CompletableFuture<Void> publish(String topic, String hubId, Instant timestamp,
                                             SpecificRecordBase event) {
         log.info("Publishing event to {} for hub {} at {}", topic, hubId, timestamp);
+        long eventTimestamp = timestamp.toEpochMilli();
+        Long kafkaTimestamp = eventTimestamp >= 0 ? eventTimestamp : null;
         ProducerRecord<String, SpecificRecordBase> record =
-                new ProducerRecord<>(topic, null, timestamp.toEpochMilli(), hubId, event);
+                new ProducerRecord<>(topic, null, kafkaTimestamp, hubId, event);
         try {
             return kafkaTemplate.send(record).handle((result, failure) -> {
                 if (failure != null) {

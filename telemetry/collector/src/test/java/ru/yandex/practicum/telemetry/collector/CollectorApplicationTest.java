@@ -2,12 +2,20 @@ package ru.yandex.practicum.telemetry.collector;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.protobuf.Empty;
+import com.google.protobuf.Timestamp;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import net.devh.boot.grpc.server.config.GrpcServerProperties;
 import org.apache.avro.generic.GenericDatumReader;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.DecoderFactory;
 import org.apache.avro.specific.SpecificRecordBase;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.KafkaException;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -24,6 +32,20 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import ru.yandex.practicum.grpc.telemetry.collector.CollectorControllerGrpc;
+import ru.yandex.practicum.grpc.telemetry.event.ActionTypeProto;
+import ru.yandex.practicum.grpc.telemetry.event.ClimateSensorProto;
+import ru.yandex.practicum.grpc.telemetry.event.ConditionTypeProto;
+import ru.yandex.practicum.grpc.telemetry.event.DeviceActionProto;
+import ru.yandex.practicum.grpc.telemetry.event.DeviceAddedEventProto;
+import ru.yandex.practicum.grpc.telemetry.event.HubEventProto;
+import ru.yandex.practicum.grpc.telemetry.event.LightSensorProto;
+import ru.yandex.practicum.grpc.telemetry.event.MotionSensorProto;
+import ru.yandex.practicum.grpc.telemetry.event.ScenarioAddedEventProto;
+import ru.yandex.practicum.grpc.telemetry.event.ScenarioConditionProto;
+import ru.yandex.practicum.grpc.telemetry.event.SensorEventProto;
+import ru.yandex.practicum.grpc.telemetry.event.SwitchSensorProto;
+import ru.yandex.practicum.grpc.telemetry.event.TemperatureSensorProto;
 import ru.yandex.practicum.kafka.telemetry.serializer.AvroSerializer;
 
 import java.time.Instant;
@@ -31,11 +53,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -44,12 +68,16 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = {"grpc.server.address=127.0.0.1", "grpc.server.port=0"})
 @AutoConfigureMockMvc
 class CollectorApplicationTest {
 
     private static final String TIMESTAMP = "2024-08-06T16:54:03.129Z";
     private static final long TIMESTAMP_MILLIS = Instant.parse(TIMESTAMP).toEpochMilli();
+    private static final Timestamp PROTO_TIMESTAMP = Timestamp.newBuilder()
+            .setSeconds(Instant.parse(TIMESTAMP).getEpochSecond())
+            .setNanos(Instant.parse(TIMESTAMP).getNano())
+            .build();
     private static final String SENSOR = """
             {"id":"sensor.1","hubId":"hub.1","timestamp":"%s",%s}
             """;
@@ -63,12 +91,24 @@ class CollectorApplicationTest {
     @Autowired
     private ObjectMapper json;
 
+    @Autowired
+    private GrpcServerProperties grpcServer;
+
     @MockBean
     private KafkaTemplate<String, SpecificRecordBase> kafka;
+
+    private ManagedChannel grpcChannel;
 
     @BeforeEach
     void acknowledgeKafkaWrites() {
         when(kafka.send(any(ProducerRecord.class))).thenReturn(CompletableFuture.completedFuture(null));
+    }
+
+    @AfterEach
+    void closeGrpcChannel() {
+        if (grpcChannel != null) {
+            grpcChannel.shutdownNow();
+        }
     }
 
     @ParameterizedTest(name = "{2} is published as Avro")
@@ -153,6 +193,152 @@ class CollectorApplicationTest {
                                 "\"type\":\"SWITCH_SENSOR_EVENT\",\"state\":true")))
                 .andExpect(status().isServiceUnavailable());
         assertThat(publishedRecord().topic()).isEqualTo("telemetry.sensors.v1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void grpcSensorEventWaitsForKafkaAcknowledgement(boolean success) throws Exception {
+        CompletableFuture<SendResult<String, SpecificRecordBase>> acknowledgement = new CompletableFuture<>();
+        when(kafka.send(any(ProducerRecord.class))).thenReturn(acknowledgement);
+        SensorEventProto event = SensorEventProto.newBuilder()
+                .setId("sensor.1")
+                .setHubId("hub.1")
+                .setTimestamp(PROTO_TIMESTAMP)
+                .setSwitchSensor(SwitchSensorProto.getDefaultInstance())
+                .build();
+
+        var response = CollectorControllerGrpc.newFutureStub(openGrpcChannel())
+                .withDeadlineAfter(5, TimeUnit.SECONDS)
+                .collectSensorEvent(event);
+        verify(kafka, timeout(5000)).send(any(ProducerRecord.class));
+        assertThat(response).isNotDone();
+
+        if (success) {
+            acknowledgement.complete(null);
+            assertThat(response.get(5, TimeUnit.SECONDS)).isEqualTo(Empty.getDefaultInstance());
+        } else {
+            acknowledgement.completeExceptionally(new KafkaException("Broker unavailable"));
+            assertThatThrownBy(() -> response.get(5, TimeUnit.SECONDS))
+                    .cause()
+                    .isInstanceOfSatisfying(StatusRuntimeException.class,
+                            failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE));
+        }
+
+        ProducerRecord<String, SpecificRecordBase> published = publishedRecord();
+        assertThat(published.topic()).isEqualTo("telemetry.sensors.v1");
+        assertThat(published.key()).isEqualTo("hub.1");
+        assertThat(published.timestamp()).isEqualTo(TIMESTAMP_MILLIS);
+        GenericRecord decoded = decode(published);
+        assertThat(decoded.get("id").toString()).isEqualTo("sensor.1");
+        assertThat(recordFields((GenericRecord) decoded.get("payload"))).containsEntry("state", false);
+    }
+
+    @Test
+    void grpcPreservesPreEpochEventTimestampInAvro() throws Exception {
+        SensorEventProto event = SensorEventProto.newBuilder()
+                .setId("sensor.1")
+                .setHubId("hub.1")
+                .setTimestamp(Timestamp.newBuilder().setSeconds(-1).setNanos(999_000_000))
+                .setSwitchSensor(SwitchSensorProto.getDefaultInstance())
+                .build();
+        var client = CollectorControllerGrpc.newBlockingStub(openGrpcChannel()).withDeadlineAfter(5, TimeUnit.SECONDS);
+
+        assertThat(client.collectSensorEvent(event)).isEqualTo(Empty.getDefaultInstance());
+
+        ProducerRecord<String, SpecificRecordBase> published = publishedRecord();
+        assertThat(published.timestamp()).isNull();
+        assertThat(decode(published).get("timestamp")).isEqualTo(-1L);
+    }
+
+    @Test
+    void grpcScenarioEventPreservesConditionAndActionValuePresence() throws Exception {
+        ScenarioAddedEventProto scenario = ScenarioAddedEventProto.newBuilder()
+                .setName("Evening lights")
+                .addCondition(ScenarioConditionProto.newBuilder().setSensorId("motion.1").setBoolValue(false))
+                .addCondition(ScenarioConditionProto.newBuilder().setSensorId("light.1")
+                        .setType(ConditionTypeProto.LUMINOSITY).setIntValue(0))
+                .addCondition(ScenarioConditionProto.newBuilder().setSensorId("switch.1")
+                        .setType(ConditionTypeProto.SWITCH))
+                .addAction(DeviceActionProto.newBuilder().setSensorId("lamp.1"))
+                .addAction(DeviceActionProto.newBuilder().setSensorId("lamp.2")
+                        .setType(ActionTypeProto.SET_VALUE).setValue(0))
+                .build();
+        HubEventProto event = HubEventProto.newBuilder()
+                .setHubId("hub.1")
+                .setTimestamp(Timestamp.getDefaultInstance())
+                .setScenarioAdded(scenario)
+                .build();
+
+        assertThat(CollectorControllerGrpc.newBlockingStub(openGrpcChannel())
+                .withDeadlineAfter(5, TimeUnit.SECONDS)
+                .collectHubEvent(event)).isEqualTo(Empty.getDefaultInstance());
+
+        ProducerRecord<String, SpecificRecordBase> published = publishedRecord();
+        assertThat(published.topic()).isEqualTo("telemetry.hubs.v1");
+        assertThat(published.key()).isEqualTo("hub.1");
+        assertThat(published.timestamp()).isZero();
+        GenericRecord decoded = decode(published);
+        Map<String, Object> expected = json.readValue("""
+                {"name":"Evening lights","conditions":[
+                    {"id":"motion.1","type":"MOTION","operation":"EQUALS","value":false},
+                    {"id":"light.1","type":"LUMINOSITY","operation":"EQUALS","value":0},
+                    {"id":"switch.1","type":"SWITCH","operation":"EQUALS","value":null}
+                ],"actions":[
+                    {"sensor_id":"lamp.1","type":"ACTIVATE","value":null},
+                    {"sensor_id":"lamp.2","type":"SET_VALUE","value":0}
+                ]}
+                """, new TypeReference<>() { });
+        assertThat(recordFields((GenericRecord) decoded.get("payload"))).isEqualTo(expected);
+    }
+
+    @ParameterizedTest
+    @MethodSource("grpcSensorPayloads")
+    void grpcPublishesSensorMeasurements(SensorEventProto.Builder payload, String payloadType,
+                                         Map<String, Object> expected) throws Exception {
+        SensorEventProto event = payload.setId("sensor.1").setHubId("hub.1").setTimestamp(PROTO_TIMESTAMP).build();
+        var client = CollectorControllerGrpc.newBlockingStub(openGrpcChannel()).withDeadlineAfter(5, TimeUnit.SECONDS);
+
+        assertThat(client.collectSensorEvent(event)).isEqualTo(Empty.getDefaultInstance());
+
+        GenericRecord decoded = decode(publishedRecord());
+        GenericRecord avroPayload = (GenericRecord) decoded.get("payload");
+        assertThat(avroPayload.getSchema().getName()).isEqualTo(payloadType);
+        assertThat(recordFields(avroPayload)).isEqualTo(expected);
+    }
+
+    private static Stream<Arguments> grpcSensorPayloads() {
+        return Stream.of(
+                Arguments.of(SensorEventProto.newBuilder().setClimateSensor(ClimateSensorProto.newBuilder()
+                                .setTemperatureC(-15).setHumidity(62).setCo2Level(950)),
+                        "ClimateSensorAvro", Map.of("temperature_c", -15, "humidity", 62, "co2_level", 950)),
+                Arguments.of(SensorEventProto.newBuilder().setLightSensor(LightSensorProto.newBuilder()
+                                .setLinkQuality(35).setLuminosity(210)),
+                        "LightSensorAvro", Map.of("link_quality", 35, "luminosity", 210)),
+                Arguments.of(SensorEventProto.newBuilder().setMotionSensor(MotionSensorProto.newBuilder()
+                                .setLinkQuality(55).setMotion(true).setVoltage(3200)),
+                        "MotionSensorAvro", Map.of("link_quality", 55, "motion", true, "voltage", 3200)),
+                Arguments.of(SensorEventProto.newBuilder().setTemperatureSensor(TemperatureSensorProto.newBuilder()
+                                .setTemperatureC(20).setTemperatureF(68)),
+                        "TemperatureSensorAvro", Map.of("temperature_c", 20, "temperature_f", 68)));
+    }
+
+    @Test
+    void grpcRejectsAnUnknownDeviceTypeBeforePublishing() {
+        HubEventProto event = HubEventProto.newBuilder()
+                .setHubId("hub.1")
+                .setDeviceAdded(DeviceAddedEventProto.newBuilder().setId("sensor.1").setTypeValue(99))
+                .build();
+        var client = CollectorControllerGrpc.newBlockingStub(openGrpcChannel()).withDeadlineAfter(5, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> client.collectHubEvent(event))
+                .isInstanceOfSatisfying(StatusRuntimeException.class,
+                        failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
+        verifyNoInteractions(kafka);
+    }
+
+    private ManagedChannel openGrpcChannel() {
+        grpcChannel = ManagedChannelBuilder.forAddress("127.0.0.1", grpcServer.getPort()).usePlaintext().build();
+        return grpcChannel;
     }
 
     private MvcResult postJson(String endpoint, String body) throws Exception {
