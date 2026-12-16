@@ -34,7 +34,7 @@ public class ScenarioEvaluator {
         return sensor.isActive() && matches(link.getCondition(), state);
     }
 
-    boolean matches(Condition condition, SensorStateAvro state) {
+    private boolean matches(Condition condition, SensorStateAvro state) {
         Integer expected = condition.getValue();
         if (state == null || expected == null) {
             return false;

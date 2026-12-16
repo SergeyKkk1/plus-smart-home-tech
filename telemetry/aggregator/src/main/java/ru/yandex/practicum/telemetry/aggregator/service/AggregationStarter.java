@@ -57,7 +57,7 @@ public class AggregationStarter {
         }
     }
 
-    void aggregate(Consumer<String, SensorEventAvro> consumer, Producer<String, SensorsSnapshotAvro> producer) {
+    private void aggregate(Consumer<String, SensorEventAvro> consumer, Producer<String, SensorsSnapshotAvro> producer) {
         Map<TopicPartition, PartitionSnapshots> partitions = new HashMap<>();
         subscribe(consumer, partitions);
 
@@ -169,7 +169,7 @@ public class AggregationStarter {
     }
 
     @PreDestroy
-    void stop() {
+    private void stop() {
         stopping = true;
         var consumer = activeConsumer;
         if (consumer != null) {

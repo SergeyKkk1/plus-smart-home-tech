@@ -10,14 +10,25 @@ import ru.yandex.practicum.kafka.telemetry.event.ConditionTypeAvro;
 import ru.yandex.practicum.kafka.telemetry.event.LightSensorAvro;
 import ru.yandex.practicum.kafka.telemetry.event.MotionSensorAvro;
 import ru.yandex.practicum.kafka.telemetry.event.SensorStateAvro;
+import ru.yandex.practicum.kafka.telemetry.event.SensorsSnapshotAvro;
 import ru.yandex.practicum.kafka.telemetry.event.SwitchSensorAvro;
 import ru.yandex.practicum.kafka.telemetry.event.TemperatureSensorAvro;
+import ru.yandex.practicum.telemetry.analyzer.entity.Action;
 import ru.yandex.practicum.telemetry.analyzer.entity.Condition;
+import ru.yandex.practicum.telemetry.analyzer.entity.Hub;
+import ru.yandex.practicum.telemetry.analyzer.entity.Scenario;
+import ru.yandex.practicum.telemetry.analyzer.entity.ScenarioAction;
+import ru.yandex.practicum.telemetry.analyzer.entity.Sensor;
 
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static ru.yandex.practicum.kafka.telemetry.event.ActionTypeAvro.ACTIVATE;
 import static ru.yandex.practicum.kafka.telemetry.event.ConditionOperationAvro.EQUALS;
 import static ru.yandex.practicum.kafka.telemetry.event.ConditionOperationAvro.GREATER_THAN;
 import static ru.yandex.practicum.kafka.telemetry.event.ConditionOperationAvro.LOWER_THAN;
@@ -29,6 +40,7 @@ import static ru.yandex.practicum.kafka.telemetry.event.ConditionTypeAvro.SWITCH
 import static ru.yandex.practicum.kafka.telemetry.event.ConditionTypeAvro.TEMPERATURE;
 
 class ScenarioEvaluatorTest {
+    private static final String SENSOR_ID = "sensor";
     private final ScenarioEvaluator evaluator = new ScenarioEvaluator();
 
     @ParameterizedTest
@@ -36,14 +48,26 @@ class ScenarioEvaluatorTest {
     void evaluatesTheRequestedMeasurement(ConditionTypeAvro type, ConditionOperationAvro operation, int reference,
                                          Object data, boolean expected) {
         var state = new SensorStateAvro(Instant.EPOCH, data);
-        assertThat(evaluator.matches(new Condition(type, operation, reference), state)).isEqualTo(expected);
+        assertThat(actionsFor(new Condition(type, operation, reference), Map.of(SENSOR_ID, state)))
+                .hasSize(expected ? 1 : 0);
     }
 
     @Test
     void requiresBothAReadingAndAReferenceValue() {
-        assertThat(evaluator.matches(new Condition(SWITCH, EQUALS, 0), null)).isFalse();
-        assertThat(evaluator.matches(new Condition(SWITCH, EQUALS, null),
-                new SensorStateAvro(Instant.EPOCH, new SwitchSensorAvro(false)))).isFalse();
+        assertThat(actionsFor(new Condition(SWITCH, EQUALS, 0), Map.of())).isEmpty();
+        var state = new SensorStateAvro(Instant.EPOCH, new SwitchSensorAvro(false));
+        assertThat(actionsFor(new Condition(SWITCH, EQUALS, null), Map.of(SENSOR_ID, state))).isEmpty();
+    }
+
+    private Stream<ScenarioAction> actionsFor(Condition condition, Map<String, SensorStateAvro> states) {
+        Sensor sensor = mock(Sensor.class);
+        when(sensor.getId()).thenReturn(SENSOR_ID);
+        when(sensor.isActive()).thenReturn(true);
+        Scenario scenario = new Scenario(mock(Hub.class), "test scenario");
+        scenario.addCondition(sensor, condition);
+        scenario.addAction(sensor, new Action(ACTIVATE, null));
+        var snapshot = new SensorsSnapshotAvro("hub", Instant.EPOCH, states);
+        return evaluator.actionsFor(snapshot, List.of(scenario));
     }
 
     private static Stream<Arguments> measurements() {

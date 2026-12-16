@@ -21,6 +21,7 @@ import ru.yandex.practicum.telemetry.analyzer.config.AnalyzerProperties;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 @Slf4j
@@ -29,11 +30,10 @@ import java.util.function.Consumer;
 public class KafkaPollingLoop {
     private final KafkaProperties kafka;
     private final SslBundles sslBundles;
-    private volatile boolean stopping;
 
     public <T> void run(AnalyzerProperties.Stream stream, Class<? extends Deserializer<T>> deserializer,
-                        Consumer<ConsumerRecord<String, T>> process) {
-        if (stopping) {
+                        BooleanSupplier stopRequested, Consumer<ConsumerRecord<String, T>> process) {
+        if (stopRequested.getAsBoolean()) {
             return;
         }
         var config = kafka.buildConsumerProperties(sslBundles);
@@ -44,12 +44,12 @@ public class KafkaPollingLoop {
 
         try (var consumer = new KafkaConsumer<String, T>(config)) {
             consumer.subscribe(List.of(stream.topic()));
-            while (!stopping) {
+            while (!stopRequested.getAsBoolean()) {
                 var records = consumer.poll(Duration.ofSeconds(1));
                 try {
                     for (var partition : records.partitions()) {
                         for (var record : records.records(partition)) {
-                            if (stopping) {
+                            if (stopRequested.getAsBoolean()) {
                                 return;
                             }
                             if (!process(record, process)) {
@@ -96,9 +96,5 @@ public class KafkaPollingLoop {
             };
         }
         return failure instanceof TransientDataAccessException || failure instanceof RecoverableDataAccessException;
-    }
-
-    void stop() {
-        stopping = true;
     }
 }

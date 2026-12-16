@@ -2,7 +2,12 @@ package ru.yandex.practicum.telemetry.analyzer.entity;
 
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
 import jakarta.persistence.MapKey;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.Table;
@@ -41,5 +46,31 @@ public class HubSnapshot {
     public void recordReading(String sensorId, Instant timestamp, byte[] avroData) {
         SensorReading reading = readings.computeIfAbsent(sensorId, id -> new SensorReading(this, id));
         reading.update(timestamp, avroData);
+    }
+
+    @Entity(name = "SensorReading")
+    @Table(name = "sensor_readings")
+    @Getter
+    @NoArgsConstructor(access = AccessLevel.PROTECTED)
+    @RequiredArgsConstructor(access = AccessLevel.PRIVATE)
+    public static class SensorReading {
+        @Id
+        @GeneratedValue(strategy = GenerationType.IDENTITY)
+        private Long id;
+
+        @ManyToOne(fetch = FetchType.LAZY, optional = false)
+        @JoinColumn(name = "hub_id", updatable = false)
+        @NonNull
+        private HubSnapshot snapshot;
+
+        @NonNull
+        private String sensorId;
+        private Instant timestamp;
+        private byte[] data;
+
+        private void update(Instant timestamp, byte[] data) {
+            this.timestamp = timestamp;
+            this.data = data;
+        }
     }
 }

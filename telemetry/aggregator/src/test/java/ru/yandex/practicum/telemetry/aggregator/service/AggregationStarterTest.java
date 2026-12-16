@@ -27,6 +27,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.util.ReflectionTestUtils.invokeMethod;
 
 class AggregationStarterTest {
     private static final KafkaTopics TOPICS = new KafkaTopics("telemetry.sensors.v1", "telemetry.snapshots.v1");
@@ -53,9 +54,9 @@ class AggregationStarterTest {
                 consumer.addRecord(reading(3, "hub-a", "one", 5 + timestampShift, true, serializer, deserializer));
                 consumer.addRecord(reading(4, "hub-a", "two", snapshotTime.getEpochSecond(), true, serializer, deserializer));
             });
-            consumer.schedulePollTask(starter::stop);
+            consumer.schedulePollTask(() -> invokeMethod(starter, "stop"));
 
-            starter.aggregate(consumer, producer);
+            invokeMethod(starter, "aggregate", consumer, producer);
 
             assertThat(consumer.committed(Set.of(PARTITION)).get(PARTITION).offset()).isEqualTo(5);
             assertThat(producer.history()).singleElement().satisfies(published -> {
@@ -96,7 +97,7 @@ class AggregationStarterTest {
                 consumer.addRecord(reading(0, "hub-a", "one", 10, true, serializer, deserializer));
             });
 
-            assertThatThrownBy(() -> starter.aggregate(consumer, producer))
+            assertThatThrownBy(() -> invokeMethod(starter, "aggregate", consumer, producer))
                     .isInstanceOf(KafkaException.class)
                     .hasMessage("Could not publish snapshot");
             assertThat(consumer.committed(Set.of(PARTITION)).get(PARTITION).offset()).isZero();
